@@ -1,0 +1,128 @@
+# syntax=docker/dockerfile:1
+FROM alpine:3.20
+
+LABEL maintainer="NRB"
+LABEL version="3.1"
+
+WORKDIR /vm
+
+RUN apk add --no-cache \
+    qemu-system-x86_64 \
+    qemu-img \
+    bash \
+    novnc \
+    websockify \
+    supervisor \
+    tigervnc \
+    alsa-lib
+
+ENV RAM=8192 \
+    CPU=4 \
+    DISK=80 \
+    VNC_PASS=NRBvnc10 \
+    WINDOWS_ISO=/vm/windows.iso
+
+RUN mkdir -p /vm
+
+RUN <<'OUTER'
+cat > /start.sh <<'SCRIPT'
+#!/bin/bash
+set -Eeuo pipefail
+
+echo "=========================================="
+echo " NRB - Windows 10 VM"
+echo "=========================================="
+echo "RAM: ${RAM} MB | CPU: ${CPU} | Disk: ${DISK} GB"
+
+if [ ! -r "${WINDOWS_ISO}" ]; then
+  echo "[ERROR] Windows ISO missing: ${WINDOWS_ISO}"
+  echo "Mount a Windows ISO you are licensed to use at /vm/windows.iso."
+  exit 1
+fi
+
+if [ ! -f /vm/disk.qcow2 ]; then
+  echo "[DISK] Creating ${DISK}GB virtual disk..."
+  qemu-img create -f qcow2 /vm/disk.qcow2 "${DISK}G"
+else
+  echo "[DISK] Existing disk found; preserving it."
+fi
+
+if [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+  ACCEL=(-enable-kvm -cpu host)
+  echo "[KVM] Hardware acceleration enabled."
+else
+  ACCEL=(-accel tcg -cpu max)
+  echo "[WARNING] KVM unavailable; software emulation will be slow."
+fi
+
+if [ -f /vm/windows-installed ]; then
+  CD_BOOT=2
+  DISK_BOOT=1
+  echo "[BOOT] Starting installed Windows."
+else
+  CD_BOOT=1
+  DISK_BOOT=2
+  echo "[BOOT] Starting Windows installer. Complete setup, then run:"
+  echo "       touch /vm/windows-installed"
+fi
+
+exec qemu-system-x86_64 \
+  "${ACCEL[@]}" \
+  -machine q35 \
+  -m "${RAM}" \
+  -smp "${CPU}",cores="${CPU}",threads=1,sockets=1 \
+  -drive file=/vm/disk.qcow2,if=none,id=osdisk,format=qcow2,cache=writeback \
+  -device ich9-ahci,id=sata \
+  -device ide-hd,drive=osdisk,bus=sata.0,bootindex="${DISK_BOOT}" \
+  -drive file="${WINDOWS_ISO}",if=none,id=winiso,media=cdrom,readonly=on \
+  -device ide-cd,drive=winiso,bus=sata.1,bootindex="${CD_BOOT}" \
+  -netdev user,id=net0 \
+  -device e1000,netdev=net0 \
+  -device ich9-intel-hda \
+  -device hda-duplex \
+  -device usb-ehci,id=usb \
+  -device usb-tablet,bus=usb.0 \
+  -vnc 0.0.0.0:0,password-secret=vncsec \
+  -object secret,id=vncsec,data="${VNC_PASS}" \
+  -smbios type=0,vendor="NRB",version="3.1" \
+  -smbios type=1,manufacturer="NRB",product="NRB",version="3.1",family="NRB" \
+  -smbios type=2,manufacturer="NRB",product="NRB" \
+  -smbios type=3,manufacturer="NRB" \
+  -device virtio-rng-pci \
+  -rtc base=localtime \
+  -name "NRB-Windows-10"
+SCRIPT
+chmod +x /start.sh
+
+cat > /etc/supervisord.conf <<'SUPERVISOR'
+[supervisord]
+nodaemon=true
+user=root
+logfile=/dev/stdout
+logfile_maxbytes=0
+loglevel=info
+
+[program:novnc]
+command=websockify --web=/usr/share/novnc/ 6080 localhost:5900
+autostart=true
+autorestart=true
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+
+[program:qemu]
+command=/bin/bash /start.sh
+autostart=true
+autorestart=false
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+stopasgroup=true
+killasgroup=true
+SUPERVISOR
+OUTER
+
+EXPOSE 6080
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisord.conf"]
